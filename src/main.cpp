@@ -1,5 +1,7 @@
+#include "EventLoop.hpp"
 #include <arpa/inet.h>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -11,12 +13,75 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+void die(const char *msg);
+void log_msg(std::string_view msg);
+int make_socket_fd();
+void set_sockopt(int socket_fd);
+sockaddr_in make_socketaddr();
+void bind_socket(int socket_fd, sockaddr_in server_addr);
+void listen_socket(int server_fd);
+std::optional<int> accept_client(int socket_fd);
+std::optional<std::string> recv_msg(int socket_fd);
+bool send_msg(int socket_fd, const std::string &msg);
+std::optional<std::string> handle_client(int client_fd, std::string server_msg);
+const char *PONG = "+PONG\r\n";
+const int16_t PORT = 6379;
+
+int main() {
+  std::cout << std::unitbuf;
+  std::cerr << std::unitbuf;
+
+  EventLoop event_loop;
+  int server_fd = make_socket_fd();
+  set_sockopt(server_fd);
+  bind_socket(server_fd, make_socketaddr());
+  listen_socket(server_fd);
+
+  log_msg("Waiting for a client to connect...");
+  log_msg("Logs from your program will appear here!");
+
+  ActionHandler process_clients = ActionHandler([server_fd, &event_loop] {
+    if (auto client_fd = accept_client(server_fd)) {
+      log_msg("Client connected");
+      ActionHandler process_client = ActionHandler([client_fd = *client_fd] {
+        auto server_msg = PONG;
+        if (auto client_msg = handle_client(client_fd, server_msg)) {
+          log_msg(server_msg);
+          log_msg(*client_msg);
+          return Event::Await;
+        } else {
+          close(client_fd);
+          return Event::Finish;
+        }
+      });
+      event_loop.post(*client_fd, process_client);
+    }
+    return Event::Await;
+  });
+
+  event_loop.post(server_fd, process_clients);
+  event_loop.start();
+  close(server_fd);
+
+  return 0;
+}
+
 void die(const char *msg) {
   std::cerr << msg << '\n';
   std::exit(1);
 }
 
 void log_msg(std::string_view msg) { std::cout << msg << '\n'; }
+
+std::optional<std::string> handle_client(int client_fd,
+                                         std::string server_msg) {
+  if (auto client_msg = recv_msg(client_fd)) {
+    if (!send_msg(client_fd, server_msg))
+      return {};
+    return client_msg;
+  }
+  return {};
+}
 
 int make_socket_fd() {
   int server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -39,7 +104,7 @@ sockaddr_in make_socketaddr() {
   struct sockaddr_in server_addr;
   server_addr.sin_family = AF_INET;
   server_addr.sin_addr.s_addr = INADDR_ANY;
-  server_addr.sin_port = htons(6379);
+  server_addr.sin_port = htons(PORT);
 
   return server_addr;
 }
@@ -48,7 +113,7 @@ void bind_socket(int socket_fd, sockaddr_in server_addr) {
   int result
       = bind(socket_fd, (struct sockaddr *)&server_addr, sizeof(server_addr));
   if (result != 0)
-    die("Failed to bind to port 6379");
+    die("Failed to bind to port");
 }
 
 void listen_socket(int server_fd) {
@@ -58,13 +123,13 @@ void listen_socket(int server_fd) {
     die("listen failed");
 }
 
-int accept_client(int socket_fd) {
+std::optional<int> accept_client(int socket_fd) {
   struct sockaddr_in client_addr;
   int client_addr_len = sizeof(client_addr);
   const int client_fd = accept(socket_fd, (struct sockaddr *)&client_addr,
                                (socklen_t *)&client_addr_len);
   if (client_fd < 0)
-    die("failed accept client");
+    return {};
 
   return client_fd;
 }
@@ -78,7 +143,7 @@ std::optional<std::string> recv_msg(int socket_fd) {
     return buf;
   } else {
     std::cerr << "recv failed or client disconnected\n";
-    return std::nullopt;
+    return {};
   }
 }
 
@@ -88,32 +153,4 @@ bool send_msg(int socket_fd, const std::string &msg) {
   if (!result)
     std::cerr << "failed to send to client message\n";
   return result;
-}
-
-const char *PONG = "+PONG\r\n";
-
-int main() {
-  std::cout << std::unitbuf;
-  std::cerr << std::unitbuf;
-
-  int server_fd = make_socket_fd();
-  set_sockopt(server_fd);
-  bind_socket(server_fd, make_socketaddr());
-  listen_socket(server_fd);
-
-  log_msg("Waiting for a client to connect...");
-  log_msg("Logs from your program will appear here!");
-
-  while (auto client_fd = accept_client(server_fd)) {
-    log_msg("Client connected");
-    while (auto msg = recv_msg(client_fd)) {
-      log_msg(*msg);
-      if (!send_msg(client_fd, PONG))
-        break;
-    }
-    close(client_fd);
-  }
-
-  close(server_fd);
-  return 0;
 }
